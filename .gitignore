@@ -5,3 +5,5 @@ __pycache__/
 *.pt
 datasets/
 sample_images/output_*.png
+*.pt
+runs/
