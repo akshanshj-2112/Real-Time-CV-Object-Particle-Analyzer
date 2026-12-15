@@ -15,7 +15,12 @@ st.set_page_config(
     layout="wide",
 )
 
-DEFAULT_YOLO_MODEL = "models/bionano_yolov8n_seg.pt"
+YOLO_MODELS = {
+    "Multi-Domain v2 (YOLOv8s @ 960)": "models/multidomain_v2_yolov8s_seg.pt",
+    "Multi-Domain v1 (TEM + SEM)": "models/multidomain_nano_yolov8n_seg.pt",
+    "TEM Specialist (Bio-Nano)": "models/bionano_yolov8n_seg.pt",
+    "Universal Zero-Shot (FastSAM-s)": "FastSAM-s.pt",
+}
 
 
 def _filter_border_contours(contours: list[np.ndarray], shape: tuple[int, ...]) -> tuple[list[np.ndarray], int]:
@@ -154,6 +159,78 @@ def load_yolo_model(model_path: str):
     return YOLO(model_path)
 
 
+@st.cache_resource
+def load_fastsam_model(model_path: str = "FastSAM-s.pt"):
+    from ultralytics import FastSAM
+
+    return FastSAM(model_path)
+
+
+def _deduplicate_tiled_contours(
+    items: list[tuple[np.ndarray, float, bool]],
+    iou_thresh: float = 0.40,
+    contain_thresh: float = 0.60,
+) -> tuple[list[np.ndarray], list[float]]:
+    """Merge detections across overlapping tiles, preferring whole particles over tile-seam fragments."""
+    if not items:
+        return [], []
+
+    ordered = sorted(items, key=lambda x: (not x[2], x[1]), reverse=True)
+    kept_cnts: list[np.ndarray] = []
+    kept_scores: list[float] = []
+    kept_boxes: list[tuple[int, int, int, int, float]] = []
+
+    for cnt, score, _ in ordered:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        x2, y2 = x + bw, y + bh
+        area = float(bw * bh)
+        if area <= 0:
+            continue
+
+        is_dup = False
+        for kx1, ky1, kx2, ky2, karea in kept_boxes:
+            ix1, iy1 = max(x, kx1), max(y, ky1)
+            ix2, iy2 = min(x2, kx2), min(y2, ky2)
+            iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+            inter = float(iw * ih)
+            if inter <= 0:
+                continue
+            union = area + karea - inter
+            iou = inter / union if union > 0 else 0.0
+            contain = inter / min(area, karea)
+            if iou >= iou_thresh or contain >= contain_thresh:
+                is_dup = True
+                break
+
+        if not is_dup:
+            kept_cnts.append(cnt)
+            kept_scores.append(score)
+            kept_boxes.append((x, y, x2, y2, area))
+
+    return kept_cnts, kept_scores
+
+
+def _generate_tiles(w: int, h: int, grid: int, overlap: float = 0.20) -> list[tuple[int, int, int, int]]:
+    """Return (x1, y1, x2, y2) coordinates for an overlapping grid x grid layout."""
+    if grid <= 1:
+        return [(0, 0, w, h)]
+
+    step_x = w / grid
+    step_y = h / grid
+    pad_x = int(step_x * overlap)
+    pad_y = int(step_y * overlap)
+
+    tiles = []
+    for r in range(grid):
+        for c in range(grid):
+            x1 = max(0, int(c * step_x) - pad_x)
+            y1 = max(0, int(r * step_y) - pad_y)
+            x2 = min(w, int((c + 1) * step_x) + pad_x)
+            y2 = min(h, int((r + 1) * step_y) + pad_y)
+            tiles.append((x1, y1, x2, y2))
+    return tiles
+
+
 def run_yolo_pipeline(
     img_bgr: np.ndarray,
     model_path: str,
@@ -161,26 +238,115 @@ def run_yolo_pipeline(
     pixel_to_unit: float,
     unit_label: str,
     exclude_border: bool,
+    tile_grid: int = 1,
 ) -> tuple[np.ndarray, dict, int]:
-    """Run cached fine-tuned YOLO segmentation with optional border filtering."""
+    """Run cached fine-tuned YOLO segmentation with optional SAHI-style tiled inference."""
     model = load_yolo_model(model_path)
+    infer_imgsz = 960 if "v2" in Path(model_path).name.lower() else 640
+    h, w = img_bgr.shape[:2]
+    tiles = _generate_tiles(w, h, tile_grid, overlap=0.20)
+
     t0 = time.perf_counter()
-    preds = model.predict(img_bgr, conf=conf, verbose=False)[0]
+    raw_items: list[tuple[np.ndarray, float, bool]] = []
+
+    for x1, y1, x2, y2 in tiles:
+        tile_img = img_bgr[y1:y2, x1:x2]
+        th, tw = tile_img.shape[:2]
+        preds = model.predict(
+            tile_img,
+            conf=conf,
+            imgsz=infer_imgsz,
+            retina_masks=True,
+            verbose=False,
+        )[0]
+
+        if preds.masks is not None and preds.masks.data is not None:
+            masks_np = preds.masks.data.cpu().numpy()
+            confs_np = preds.boxes.conf.cpu().numpy() if preds.boxes is not None else np.ones(len(masks_np))
+            for mask_arr, score in zip(masks_np, confs_np):
+                mask_u8 = (mask_arr > 0.5).astype(np.uint8) * 255
+                if mask_u8.shape[:2] != (th, tw):
+                    mask_u8 = cv2.resize(mask_u8, (tw, th), interpolation=cv2.INTER_NEAREST)
+                cnts, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if cnts:
+                    largest = max(cnts, key=cv2.contourArea)
+                    if cv2.contourArea(largest) > 5:
+                        bx, by, bw, bh = cv2.boundingRect(largest)
+                        touches_internal_seam = (
+                            (x1 > 0 and bx <= 2)
+                            or (y1 > 0 and by <= 2)
+                            or (x2 < w and (bx + bw) >= tw - 2)
+                            or (y2 < h and (by + bh) >= th - 2)
+                        )
+                        shifted = largest + np.array([[[x1, y1]]], dtype=largest.dtype)
+                        raw_items.append((shifted, float(score), touches_internal_seam))
+
+    if tile_grid > 1:
+        contours, scores = _deduplicate_tiled_contours(raw_items)
+    else:
+        contours = [it[0] for it in raw_items]
+        scores = [it[1] for it in raw_items]
+
+    removed = 0
+    if exclude_border and contours:
+        filtered_cnts, filtered_scores = [], []
+        for cnt, sc in zip(contours, scores):
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            touches = (x <= 1) or (y <= 1) or ((x + bw) >= (w - 1)) or ((y + bh) >= (h - 1))
+            if touches:
+                removed += 1
+            else:
+                filtered_cnts.append(cnt)
+                filtered_scores.append(sc)
+        contours, scores = filtered_cnts, filtered_scores
+
+    method_name = f"YOLOv8-seg ({tile_grid}x{tile_grid} Tiled)" if tile_grid > 1 else "YOLOv8-seg"
+    records = _build_records_from_contours(contours, pixel_to_unit, method_name, scores=scores)
+    df = results_to_dataframe(records)
+    stats = compute_distribution_stats(df, unit=unit_label)
+    annotated = _annotate_contours(img_bgr, contours, scores=scores)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return annotated, {"df": df, "stats": stats, "elapsed_ms": elapsed_ms}, removed
+
+
+def run_fastsam_pipeline(
+    img_bgr: np.ndarray,
+    model_path: str,
+    conf: float,
+    pixel_to_unit: float,
+    unit_label: str,
+    exclude_border: bool,
+    max_area_ratio: float = 0.40,
+) -> tuple[np.ndarray, dict, int]:
+    """Run zero-shot FastSAM segmentation and reject full-frame background masks."""
+    model = load_fastsam_model(model_path)
+    t0 = time.perf_counter()
+    preds = model.predict(
+        img_bgr,
+        conf=conf,
+        iou=0.7,
+        imgsz=1024,
+        retina_masks=True,
+        verbose=False,
+    )[0]
 
     contours: list[np.ndarray] = []
     scores: list[float] = []
     h, w = img_bgr.shape[:2]
+    max_mask_area = max_area_ratio * (h * w)
 
     if preds.masks is not None and preds.masks.data is not None:
         masks_np = preds.masks.data.cpu().numpy()
         confs_np = preds.boxes.conf.cpu().numpy() if preds.boxes is not None else np.ones(len(masks_np))
         for mask_arr, score in zip(masks_np, confs_np):
             mask_u8 = (mask_arr > 0.5).astype(np.uint8) * 255
-            mask_resized = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
-            cnts, _ = cv2.findContours(mask_resized, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if mask_u8.shape[:2] != (h, w):
+                mask_u8 = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+            cnts, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if cnts:
                 largest = max(cnts, key=cv2.contourArea)
-                if cv2.contourArea(largest) > 5:
+                area = cv2.contourArea(largest)
+                if 20 < area < max_mask_area:
                     contours.append(largest)
                     scores.append(float(score))
 
@@ -197,7 +363,7 @@ def run_yolo_pipeline(
                 filtered_scores.append(sc)
         contours, scores = filtered_cnts, filtered_scores
 
-    records = _build_records_from_contours(contours, pixel_to_unit, "YOLOv8-seg", scores=scores)
+    records = _build_records_from_contours(contours, pixel_to_unit, "FastSAM (Zero-Shot)", scores=scores)
     df = results_to_dataframe(records)
     stats = compute_distribution_stats(df, unit=unit_label)
     annotated = _annotate_contours(img_bgr, contours, scores=scores)
@@ -240,8 +406,8 @@ def _format_metric(val) -> str:
 # --- Sidebar Controls ---
 st.title("🔬 Real-Time CV Object & Particle Size Analyzer")
 st.caption(
-    "Compare classical Marker-Controlled Watershed against fine-tuned YOLOv8-seg "
-    "with physical scale calibration and PSD metrics."
+    "Compare classical Marker-Controlled Watershed against multi-domain fine-tuned YOLOv8-seg "
+    "and zero-shot FastSAM with physical scale calibration and PSD metrics."
 )
 
 with st.sidebar:
@@ -261,12 +427,27 @@ with st.sidebar:
     st.header("2. Engine & Thresholds")
     engine = st.radio(
         "Segmentation method",
-        options=["Fine-Tuned YOLOv8-seg", "Classical Watershed", "Side-by-Side Comparison"],
+        options=["Deep Learning (YOLO / FastSAM)", "Classical Watershed", "Side-by-Side Comparison"],
         index=2,
     )
-    model_path = st.text_input("YOLO weights path", value=DEFAULT_YOLO_MODEL)
-    conf_thresh = st.slider("YOLO confidence threshold", min_value=0.05, max_value=0.95, value=0.25, step=0.05)
-    invert_bg = st.checkbox("Invert contrast for Watershed (dark/bright flip)", value=False)
+    selected_model_label = st.selectbox("AI model", options=list(YOLO_MODELS.keys()) + ["Custom path"], index=0)
+    if selected_model_label == "Custom path":
+        model_path = st.text_input("Custom weights path", value=YOLO_MODELS["Multi-Domain v2 (YOLOv8s @ 960)"])
+    else:
+        model_path = YOLO_MODELS[selected_model_label]
+
+    conf_thresh = st.slider("AI confidence threshold", min_value=0.05, max_value=0.95, value=0.25, step=0.05)
+    tile_mode = st.selectbox(
+        "AI inference tiling (SAHI)",
+        options=["Auto (>1500 px)", "Off (1×1 Fast)", "Tiled 2×2 (Dense / Small)", "Tiled 3×3 (Ultra High-Res)"],
+        index=0,
+    )
+
+    bg_mode = st.selectbox(
+        "Watershed background polarity",
+        options=["Auto-detect", "Light background (TEM)", "Dark background (SEM / Fluorescence)"],
+        index=0,
+    )
     ws_min_area = st.slider("Watershed min area (px²)", min_value=10, max_value=1000, value=50, step=10)
     ws_dist_thresh = st.slider("Watershed split sensitivity", min_value=0.05, max_value=0.80, value=0.25, step=0.05)
 
@@ -308,24 +489,67 @@ if img_bgr is None:
 
 
 # --- Run Selected Engine(s) ---
-if engine in ("Fine-Tuned YOLOv8-seg", "Side-by-Side Comparison"):
-    if not Path(model_path).exists():
-        st.error(f"YOLO model file not found at `{model_path}`.")
+is_fastsam = "fastsam" in model_path.lower()
+ai_heading = "Universal Zero-Shot (FastSAM-s)" if is_fastsam else selected_model_label
+tile_grid = 1
+
+if engine in ("Deep Learning (YOLO / FastSAM)", "Side-by-Side Comparison"):
+    if not is_fastsam and not Path(model_path).exists():
+        st.error(f"Model file not found at `{model_path}`.")
         st.stop()
-    yolo_annotated, yolo_out, yolo_removed = run_yolo_pipeline(
-        img_bgr, model_path, conf_thresh, pixel_to_unit, unit_label, exclude_border
-    )
+
+    if tile_mode == "Auto (>1500 px)":
+        tile_grid = 3 if max(img_bgr.shape[:2]) >= 2400 else (2 if max(img_bgr.shape[:2]) >= 1500 else 1)
+    elif tile_mode.startswith("Tiled 2"):
+        tile_grid = 2
+    elif tile_mode.startswith("Tiled 3"):
+        tile_grid = 3
+
+    if is_fastsam:
+        yolo_annotated, yolo_out, yolo_removed = run_fastsam_pipeline(
+            img_bgr, model_path, conf_thresh, pixel_to_unit, unit_label, exclude_border
+        )
+    else:
+        yolo_annotated, yolo_out, yolo_removed = run_yolo_pipeline(
+            img_bgr,
+            model_path,
+            conf_thresh,
+            pixel_to_unit,
+            unit_label,
+            exclude_border,
+            tile_grid=tile_grid,
+        )
     yolo_df = yolo_out["df"]
     yolo_stats = yolo_out["stats"]
 
-    if not yolo_df.empty and "confidence" in yolo_df.columns and float(yolo_df["confidence"].mean()) < 0.60:
+    if (
+        not is_fastsam
+        and not yolo_df.empty
+        and "confidence" in yolo_df.columns
+        and float(yolo_df["confidence"].mean()) < 0.35
+    ):
         st.warning(
-            f"Low average YOLO confidence ({yolo_df['confidence'].mean():.2f}). "
-            "This image may differ from the training domain (dark spheres on light TEM)—try Classical Watershed "
-            "or check Side-by-Side Comparison."
+            f"Low average confidence ({yolo_df['confidence'].mean():.2f}). "
+            "Try switching to Universal Zero-Shot (FastSAM-s) or Classical Watershed."
         )
 
+detected_polarity_note = ""
 if engine in ("Classical Watershed", "Side-by-Side Comparison"):
+    if bg_mode == "Auto-detect":
+        gray_check = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        border_pixels = np.concatenate([
+            gray_check[0, :],
+            gray_check[-1, :],
+            gray_check[:, 0],
+            gray_check[:, -1],
+        ])
+        invert_bg = float(np.median(border_pixels)) < 127.0
+        detected_polarity_note = (
+            "Auto-detected dark background (inverted)" if invert_bg else "Auto-detected light background"
+        )
+    else:
+        invert_bg = bg_mode.startswith("Dark")
+
     ws_annotated, ws_out, ws_stats, ws_removed = run_watershed_pipeline(
         img_bgr,
         pixel_to_unit,
@@ -344,14 +568,19 @@ st.subheader(f"Results — `{source_name}` ({img_bgr.shape[1]}×{img_bgr.shape[0
 if engine == "Side-by-Side Comparison":
     col_l, col_r = st.columns(2)
     with col_l:
-        st.markdown("### Fine-Tuned YOLOv8-seg")
+        st.markdown(f"### {ai_heading}")
         st.image(cv2.cvtColor(yolo_annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
         m1, m2, m3 = st.columns(3)
         m1.metric("Count", yolo_stats.get("count", 0))
         m2.metric(f"D50 ({unit_label})", _format_metric(yolo_stats.get("d50")))
         m3.metric("Time", f"{yolo_out['elapsed_ms']:.1f} ms")
+        ai_notes = []
+        if not is_fastsam and tile_grid > 1:
+            ai_notes.append(f"SAHI {tile_grid}×{tile_grid} tiled inference")
         if exclude_border and yolo_removed > 0:
-            st.caption(f"Excluded {yolo_removed} border-touching particle(s).")
+            ai_notes.append(f"Excluded {yolo_removed} border-touching particle(s)")
+        if ai_notes:
+            st.caption(" · ".join(ai_notes))
 
     with col_r:
         st.markdown("### Classical Watershed")
@@ -360,8 +589,13 @@ if engine == "Side-by-Side Comparison":
         m1.metric("Count", ws_stats.get("count", 0))
         m2.metric(f"D50 ({unit_label})", _format_metric(ws_stats.get("d50")))
         m3.metric("Time", f"{ws_out['elapsed_ms']:.1f} ms")
+        ws_notes = []
+        if detected_polarity_note:
+            ws_notes.append(detected_polarity_note)
         if exclude_border and ws_removed > 0:
-            st.caption(f"Excluded {ws_removed} border-touching particle(s).")
+            ws_notes.append(f"Excluded {ws_removed} border-touching particle(s)")
+        if ws_notes:
+            st.caption(" · ".join(ws_notes))
 
     st.divider()
     c_hist1, c_hist2 = st.columns(2)
@@ -370,14 +604,14 @@ if engine == "Side-by-Side Comparison":
     with c_hist2:
         st.pyplot(plot_psd_histogram(ws_df, ws_stats, unit_label))
 
-    tab_yolo, tab_ws = st.tabs(["YOLOv8-seg Measurements", "Watershed Measurements"])
-    with tab_yolo:
+    tab_ai, tab_ws = st.tabs([f"{ai_heading} Measurements", "Watershed Measurements"])
+    with tab_ai:
         st.dataframe(yolo_df, use_container_width=True)
         if not yolo_df.empty:
             st.download_button(
-                "Download YOLO Metrics CSV",
+                "Download AI Metrics CSV",
                 data=yolo_df.to_csv(index=False).encode("utf-8"),
-                file_name=f"{Path(source_name).stem}_yolo_metrics.csv",
+                file_name=f"{Path(source_name).stem}_ai_metrics.csv",
                 mime="text/csv",
             )
     with tab_ws:
@@ -390,21 +624,26 @@ if engine == "Side-by-Side Comparison":
                 mime="text/csv",
             )
 
-elif engine == "Fine-Tuned YOLOv8-seg":
+elif engine == "Deep Learning (YOLO / FastSAM)":
     col_img, col_chart = st.columns([1.2, 1])
     with col_img:
         st.image(cv2.cvtColor(yolo_annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
     with col_chart:
         st.pyplot(plot_psd_histogram(yolo_df, yolo_stats, unit_label))
         st.json(yolo_stats)
+    ai_notes = []
+    if not is_fastsam and tile_grid > 1:
+        ai_notes.append(f"SAHI {tile_grid}×{tile_grid} tiled inference")
     if exclude_border and yolo_removed > 0:
-        st.caption(f"Excluded {yolo_removed} border-touching particle(s).")
+        ai_notes.append(f"Excluded {yolo_removed} border-touching particle(s)")
+    if ai_notes:
+        st.caption(" · ".join(ai_notes))
     st.dataframe(yolo_df, use_container_width=True)
     if not yolo_df.empty:
         st.download_button(
             "Download Metrics CSV",
             data=yolo_df.to_csv(index=False).encode("utf-8"),
-            file_name=f"{Path(source_name).stem}_yolo_metrics.csv",
+            file_name=f"{Path(source_name).stem}_ai_metrics.csv",
             mime="text/csv",
         )
 
@@ -415,8 +654,13 @@ else:  # Classical Watershed
     with col_chart:
         st.pyplot(plot_psd_histogram(ws_df, ws_stats, unit_label))
         st.json(ws_stats)
+    ws_notes = []
+    if detected_polarity_note:
+        ws_notes.append(detected_polarity_note)
     if exclude_border and ws_removed > 0:
-        st.caption(f"Excluded {ws_removed} border-touching particle(s).")
+        ws_notes.append(f"Excluded {ws_removed} border-touching particle(s)")
+    if ws_notes:
+        st.caption(" · ".join(ws_notes))
     st.dataframe(ws_df, use_container_width=True)
     if not ws_df.empty:
         st.download_button(
