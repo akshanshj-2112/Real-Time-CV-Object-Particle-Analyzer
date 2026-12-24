@@ -1,0 +1,20 @@
+[project]
+name = "particle-analyzer"
+version = "2.0.0"
+description = "Particle segmentation and size-distribution analysis for microscopy images"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-only" }
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["*.md"]  # docs hold illustrative snippets, not formatted code
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "NPY", "PD", "RUF"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]  # line length is left to `ruff format`
+
+[tool.pytest.ini_options]
+markers = ["model: loads real model weights (slow)"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

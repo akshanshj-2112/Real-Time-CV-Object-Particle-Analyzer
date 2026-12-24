@@ -1,9 +1,21 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
+
+# OS
 .DS_Store
-*.pt
+
+# Data and training outputs (large, regenerable)
 datasets/
-sample_images/output_*.png
-*.pt
 runs/
+results/
+eval_*.csv
+sample_images/output_*.png
+
+# Model weights: ignore downloads and old checkpoints, keep only the shipped v2 model
+*.pt
+!models/multidomain_v2_yolov8s_seg.pt
+week1_output.png

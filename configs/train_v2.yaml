@@ -1,0 +1,21 @@
+# Exactly the settings stored in models/multidomain_v2_yolov8s_seg.pt (train_args).
+# Copy this file for each new experiment instead of editing it, e.g. train_v3.yaml.
+model: yolov8s-seg.pt          # COCO-pretrained starting point
+data: datasets/multidomain_v2/data.yaml
+imgsz: 960
+epochs: 80
+patience: 100                  # > epochs, i.e. no early stopping
+batch: 4
+optimizer: AdamW
+lr0: 0.002
+seed: 0
+deterministic: true
+degrees: 180                   # particles have no "up"
+flipud: 0.5
+fliplr: 0.5
+mosaic: 1.0
+close_mosaic: 10
+hsv_v: 0.4
+scale: 0.5
+project: runs/segment
+name: multidomain_v2
