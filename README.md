@@ -498,7 +498,7 @@ Real-Time-CV-Object-Particle-Analyzer/
 | Log size axis | off | For wide distributions |
 
 ---
-<!-->
+<!--
 ## 15. Problem-statement traceability
 
 | Requirement | Status | Where |
