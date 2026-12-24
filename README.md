@@ -498,7 +498,7 @@ Real-Time-CV-Object-Particle-Analyzer/
 | Log size axis | off | For wide distributions |
 
 ---
-
+<!-->
 ## 15. Problem-statement traceability
 
 | Requirement | Status | Where |
@@ -554,3 +554,4 @@ Real-Time-CV-Object-Particle-Analyzer/
 ## License
 
 GPL-3.0; see [LICENSE](LICENSE). Note that Ultralytics YOLOv8 and FastSAM weights are distributed under AGPL-3.0.
+-->
